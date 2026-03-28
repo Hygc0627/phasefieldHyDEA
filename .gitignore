@@ -1,0 +1,20 @@
+**/.DS_Store
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/*.swp
+**/*.swo
+**/.vscode/
+**/.idea/
+
+# Nested repository backups after flattening
+HyDEA/.git.backup/
+HyDEA/PetIBM/.git.backup/
+ding_nsch_reproduction/.git.backup/
+
+# Large/generated artifacts that GitHub rejects or that do not belong in source control
+HyDEA/petibm.zip
+HyDEA/**/*.state
+HyDEA/**/Logger/
+HyDEA/**/build/
+HyDEA/**/output/

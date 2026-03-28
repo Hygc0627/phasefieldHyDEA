@@ -1,0 +1,747 @@
+\documentclass[11pt,a4paper]{ctexart}
+
+\usepackage{amsmath,amssymb,bm}
+\usepackage{booktabs}
+\usepackage{geometry}
+\usepackage{hyperref}
+\usepackage{longtable}
+\usepackage{array}
+
+\geometry{margin=2.4cm}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  urlcolor=blue,
+  citecolor=blue
+}
+
+\title{当前项目主求解器的数值方法、耦合流程与使用说明}
+\author{ding\_nsch\_reproduction 当前实现说明}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\tableofcontents
+\newpage
+
+\begin{abstract}
+本文档面向当前仓库中的主求解器 \texttt{ding\_nsch}，系统说明该程序在当前版本下实际执行的数值流程，包括：空间离散网格布局、Cahn--Hilliard 方程的离散与求解、Navier--Stokes 方程的预测--投影求解、表面张力的构造方式、CH--NS 的步内耦合策略、时间推进顺序，以及程序的输入输出与使用方法。本文特别强调“当前代码真实实现的算法”，而不是理想化的论文目标版本；凡是与 Ding, Spelt, Shu (JCP 2007) 的目标结构一致之处与仍属工程近似之处，文中均会明确指出。
+\end{abstract}
+
+\section{引言}
+
+当前仓库同时包含若干阶段性模块（如 \texttt{phase1}、\texttt{phase2}、\texttt{phase3}），以及一个主程序入口 \texttt{ding\_nsch}。本文关注的是主程序 \texttt{src/main.cpp + src/solver.cpp} 这一条完整耦合路径，因为它是当前可以直接运行二维多相流模拟的主求解器。
+
+从实现结构上看，这个主求解器已经具备如下核心特征：
+\begin{itemize}
+  \item 二维、均匀笛卡尔 MAC / staggered grid；
+  \item 标量场位于体心，速度分量位于面心；
+  \item 相场使用守恒通量形式的半隐式 Cahn--Hilliard 推进；
+  \item 动量方程使用论文风格的中心差分对流、Crank--Nicolson 风格黏性项和非增量 projection；
+  \item 表面张力按 $\mu \nabla C$ 形式构造，并插值到速度控制体所在位置；
+  \item 每个时间步按论文 §3 的单次顺序执行：CH $\rightarrow$ $C^{n+1/2}$ 表面张力 $\rightarrow$ NS/projection。
+\end{itemize}
+
+需要特别说明的是，当前主求解器虽然总体结构已经靠近 Ding 2007 的思路，但它仍然是“工程复现中的当前版本”，不是逐式逐系数完全等同于论文的最终版。文中会对这一点进行区分。
+
+\section{控制方程与无量纲参数}
+
+\subsection{当前代码中实际对应的未知量}
+
+当前主求解器显式存储如下场变量：
+\begin{itemize}
+  \item 相场 $C$；
+  \item 化学势 $\mu$；
+  \item 压力 $p$；
+  \item 压力修正 $\delta p$；
+  \item 密度 $\rho(C)$；
+  \item 黏度 $\eta(C)$；
+  \item 速度 $\bm{u}=(u,v)$。
+\end{itemize}
+
+需要注意：代码中并没有单独定义论文常写的 $\phi$ 变量，而是直接使用 \texttt{mu\_} 作为 chemical potential。因此，若沿用某些文献记号，可以将当前代码中的 $\mu$ 视作文献中的化学势 $\phi$。
+
+\subsection{材料参数插值}
+
+当前代码采用如下线性插值关系：
+\begin{equation}
+\rho(C) = C + (1-C)k_\rho,
+\end{equation}
+\begin{equation}
+\eta(C) = C + (1-C)k_\eta,
+\end{equation}
+其中 $k_\rho=\texttt{density\_ratio}$，$k_\eta=\texttt{viscosity\_ratio}$。
+
+这意味着：
+\begin{itemize}
+  \item 当 $C=1$ 时，对应“重相/液相”一侧，$\rho=1$，$\eta=1$；
+  \item 当 $C=0$ 时，对应“轻相/气相”一侧，$\rho=k_\rho$，$\eta=k_\eta$。
+\end{itemize}
+
+\subsection{Cahn--Hilliard 方程}
+
+从 \texttt{update\_chemical\_potential()}、\texttt{build\_phase\_advection\_fluxes()} 和 \texttt{build\_phase\_diffusion\_fluxes()} 的实现可见，当前代码所对应的 Cahn--Hilliard 系统可写为
+\begin{equation}
+\frac{\partial C}{\partial t} + \nabla \cdot (\bm{u} C)
+= \frac{1}{Pe}\nabla \cdot \left(M(C)\nabla \mu\right),
+\label{eq:ch}
+\end{equation}
+其中 mobility 取为
+\begin{equation}
+M(C)=\max\bigl(0,\;C(1-C)\bigr).
+\end{equation}
+
+化学势离散对应的连续形式为
+\begin{equation}
+\mu = \alpha \left(\frac{W'(C)}{Cn} - Cn\,\Delta C \right),
+\qquad
+\alpha = 6\sqrt{2},
+\label{eq:mu}
+\end{equation}
+其中双稳态势函数为
+\begin{equation}
+W(C)=\frac{1}{4}C^2(1-C)^2,
+\qquad
+W'(C)=\frac{1}{2}C(1-C)(1-2C).
+\end{equation}
+
+\subsection{Navier--Stokes 方程}
+
+从 \texttt{compute\_momentum\_fluxes()}、\texttt{stress\_divergence\_u/v()}、\texttt{solve\_momentum\_predictor()} 与 \texttt{apply\_pressure\_velocity\_correction()} 的实现可见，当前程序求解的是一个变密度、变黏度的不可压两相流系统，其离散所对应的连续形式可写为
+\begin{equation}
+\nabla \cdot \bm{u} = 0,
+\label{eq:incomp}
+\end{equation}
+\begin{equation}
+\frac{\partial \bm{u}}{\partial t}
+ + \frac{1}{\rho}\nabla\cdot(\rho \bm{u}\bm{u})
+= -\frac{1}{\rho}\nabla p
+ + \frac{1}{Re\,\rho}\nabla\cdot\left[\eta\left(\nabla \bm{u} + \nabla \bm{u}^{T}\right)\right]
+ + \bm{f}_b
+ + \frac{1}{\rho}\bm{f}_{st}.
+\label{eq:ns}
+\end{equation}
+
+其中体力为
+\begin{equation}
+\bm{f}_b=(\texttt{body\_force\_x},\texttt{body\_force\_y}),
+\end{equation}
+表面张力采用 diffuse-interface 常见形式
+\begin{equation}
+\bm{f}_{st}=\frac{1}{Re\,Ca}\,\mu \nabla C.
+\label{eq:surf_force}
+\end{equation}
+
+\section{空间离散：当前主求解器的网格与变量布局}
+
+\subsection{均匀二维 MAC 网格}
+
+主求解器使用二维均匀笛卡尔网格，网格步长为
+\begin{equation}
+\Delta x = \frac{L_x}{N_x},
+\qquad
+\Delta y = \frac{L_y}{N_y}.
+\end{equation}
+
+变量布局如下：
+\begin{itemize}
+  \item 体心（cell center）：$C,\mu,\rho,\eta,p,\delta p$；
+  \item $x$ 向面心（vertical face center）：$u$；
+  \item $y$ 向面心（horizontal face center）：$v$。
+\end{itemize}
+
+因此，当前主求解器并不是 collocated-grid 原型，而是已经使用 staggered / MAC 布局。
+
+\subsection{当前代码中的离散算子}
+
+在体心上：
+\begin{equation}
+(\nabla_h\cdot \bm{u})_{i,j}
+= \frac{u_{i+\frac12,j}-u_{i-\frac12,j}}{\Delta x}
+ + \frac{v_{i,j+\frac12}-v_{i,j-\frac12}}{\Delta y}.
+\end{equation}
+
+体心梯度与 Laplace 算子使用标准中心差分：
+\begin{equation}
+(\partial_x C)_{i,j}
+= \frac{C_{i+1,j}-C_{i-1,j}}{2\Delta x},
+\qquad
+(\partial_y C)_{i,j}
+= \frac{C_{i,j+1}-C_{i,j-1}}{2\Delta y},
+\end{equation}
+\begin{equation}
+(\Delta_h C)_{i,j}
+= \frac{C_{i+1,j}-2C_{i,j}+C_{i-1,j}}{\Delta x^2}
+ + \frac{C_{i,j+1}-2C_{i,j}+C_{i,j-1}}{\Delta y^2}.
+\end{equation}
+
+从体心到面心、角点的材料系数插值则分别使用线性平均与四点平均。例如，
+\begin{equation}
+\rho_{i+\frac12,j} = \frac{\rho_{i,j}+\rho_{i-1,j}}{2},
+\qquad
+\rho_{i+\frac12,j+\frac12}
+= \frac{\rho_{i,j}+\rho_{i-1,j}+\rho_{i,j-1}+\rho_{i-1,j-1}}{4}.
+\end{equation}
+
+\subsection{边界条件的当前实现}
+
+当前主求解器只通过 \texttt{periodic\_x} 和 \texttt{periodic\_y} 两个布尔开关控制边界：
+\begin{itemize}
+  \item 若某方向为周期边界，则 ghost cell 做周期回填；
+  \item 若某方向为非周期边界，则标量场采用零法向梯度延拓；
+  \item 速度场在非周期边界上采用壁面零速度和反射 ghost 的形式，因此当前实现对应的是 no-slip / no-penetration 壁面。
+\end{itemize}
+
+也就是说，当前主求解器并未提供独立的 slip-wall 选项；非周期边界在现阶段统一按无滑移壁处理。
+
+\section{Cahn--Hilliard 模块的当前实现}
+
+\subsection{化学势的离散}
+
+化学势在体心直接计算为
+\begin{equation}
+\mu_{i,j}
+ =
+\alpha
+\left(
+\frac{W'(C_{i,j})}{Cn}
+ -
+Cn\,\Delta_h C_{i,j}
+\right),
+\qquad
+\alpha = 6\sqrt{2}.
+\end{equation}
+
+这里的界面平衡剖面对应于
+\begin{equation}
+C(r)\approx \frac12 - \frac12\tanh\left(\frac{r-R}{2\sqrt{2}Cn}\right),
+\end{equation}
+这也是当前初始化静止液滴时所采用的 profile。
+
+\subsection{对流项：有限体积守恒通量 + WENO5}
+
+相场对流项并不是简单中心差分，而是先在面上重构 $C$，再构造守恒通量：
+\begin{equation}
+F^x_{i+\frac12,j} = u_{i+\frac12,j}\, C^{WENO}_{i+\frac12,j},
+\qquad
+F^y_{i,j+\frac12} = v_{i,j+\frac12}\, C^{WENO}_{i,j+\frac12}.
+\end{equation}
+
+随后在体心取散度：
+\begin{equation}
+\mathcal{A}_{i,j}(C,\bm{u})
+ = -\frac{F^x_{i+\frac12,j}-F^x_{i-\frac12,j}}{\Delta x}
+   -\frac{F^y_{i,j+\frac12}-F^y_{i,j-\frac12}}{\Delta y}.
+\end{equation}
+
+当前程序在 $x$ 与 $y$ 两个方向上都使用五点 WENO 重构。若边界为非周期，ghost 标量由零法向梯度延拓，因此边界附近仍然走统一的单侧 WENO 闭合，而不是退化成常值外推。
+
+\subsection{扩散项与稳定化分裂}
+
+当前代码先构造
+\begin{equation}
+\nabla \cdot \left(M(C)\nabla \mu\right)
+\end{equation}
+的守恒通量离散，同时额外显式构造
+\begin{equation}
+\Delta_h C,\qquad \Delta_h^2 C,
+\end{equation}
+并在时间推进中采用
+\begin{equation}
+\frac{1}{Pe}
+\left[
+\nabla_h\cdot(M\nabla_h \mu)
+-
+a_1 \Delta_h C
++
+a_2 \Delta_h^2 C
+\right]
+\end{equation}
+这类 split semi-implicit 稳定化写法。
+
+这里的 $a_1,a_2$ 分别来自配置参数
+\texttt{stabilization\_a1} 与 \texttt{stabilization\_a2}。
+
+\subsection{时间推进：BDF2/AB2 风格的半隐式 CH}
+
+当前代码中，CH 更新由 \texttt{solve\_cahn\_hilliard\_semi\_implicit()} 完成。其核心结构与 Ding 2007 Eq.\,(25) 的 split semi-implicit 思路一致，可概括为
+\begin{equation}
+\frac{3C^{n+1}-4C^n+C^{n-1}}{2\Delta t}
+ =
+\frac{a_1\Delta_h C^{n+1}-a_2\Delta_h^2 C^{n+1}}{Pe}
+ +
+\left[2\mathcal{A}^n-\mathcal{A}^{n-1}\right],
+\label{eq:ch_bdf2}
+\end{equation}
+其中 $\mathcal{A}^n$ 表示当前时刻所有显式项的组合，包括对流和未被移入隐式部分的扩散项。
+
+首步启动时，代码退化为一阶形式：
+\begin{equation}
+\frac{C^{1}-C^0}{\Delta t} = \mathcal{A}^0 + \text{implicit part}.
+\end{equation}
+
+\subsection{线性系统求解方式}
+
+需要强调：虽然整体时间离散已写成 BDF2/AB2 + split semi-implicit 结构，但当前主求解器并没有为 CH 子问题组装一个稀疏矩阵后用 Krylov 求解，而是采用加权的 stationary iteration 来迭代求解隐式线性系统。其每轮迭代本质上是
+\begin{equation}
+C^{(m+1)}_{i,j}
+ =
+C^{(m)}_{i,j}
+ +
+\omega \frac{R_{i,j}}{D_{i,j}},
+\end{equation}
+其中 $R_{i,j}$ 是局部残差，$D_{i,j}$ 是对角近似，$\omega=0.9$。
+
+因此，当前 CH 实现的准确表述应为：
+\begin{quote}
+这是一个论文风格的半隐式分裂时间推进，但隐式子问题仍使用工程型 stationary iteration 求解，而不是已经上到成熟的稀疏线性求解器。
+\end{quote}
+
+\subsection{质量守恒修正}
+
+每次 CH 内迭代完成一轮 sweep 之后，当前代码都会重新计算 $C$ 的平均值，并施加常数平移，使其回到目标平均值：
+\begin{equation}
+\overline{C}^{(m+1)} \leftarrow \text{target mean}.
+\end{equation}
+
+这一处理对应了代码中的 mean-shift 操作，其作用是抑制数值漂移并维持总体质量守恒。
+
+\section{Navier--Stokes 模块的当前实现}
+
+\subsection{动量对流项：中心差分的 MAC 对流算子}
+
+与论文 §3.2 一致，当前主求解器在动量方程中使用中心差分形式的对流算子。在 $u$ 控制体上，程序构造
+\begin{equation}
+\mathcal{N}_u
+=
+\left(u\frac{\partial u}{\partial x}+v\frac{\partial u}{\partial y}\right)_{i+\frac12,j},
+\end{equation}
+其中 $v$ 在 $u$ 面心处通过周围四个 $v$ 值做双线性平均获得。
+
+在 $v$ 控制体上，构造
+\begin{equation}
+\mathcal{N}_v
+=
+\left(u\frac{\partial v}{\partial x}+v\frac{\partial v}{\partial y}\right)_{i,j+\frac12},
+\end{equation}
+其中 $u$ 在 $v$ 面心处通过周围四个 $u$ 值做双线性平均获得。
+
+这一步已经不再使用旧版本里的迎风型动量重构；主求解器当前按论文方式固定为中心差分对流。
+
+\subsection{黏性项：MAC 应力散度}
+
+当前代码不是用简单的 $\eta \Delta \bm{u}$，而是直接离散
+\begin{equation}
+\nabla\cdot\left[\eta\left(\nabla \bm{u}+\nabla \bm{u}^{T}\right)\right].
+\end{equation}
+
+例如在 $u$ 控制体上，代码对应的形式是
+\begin{equation}
+\left[\nabla\cdot\bm{\tau}\right]_u
+ =
+\partial_x \left(2\eta \partial_x u\right)
++
+\partial_y \left[\eta(\partial_y u + \partial_x v)\right],
+\end{equation}
+在 $v$ 控制体上则是
+\begin{equation}
+\left[\nabla\cdot\bm{\tau}\right]_v
+ =
+\partial_x \left[\eta(\partial_x v + \partial_y u)\right]
++
+\partial_y \left(2\eta \partial_y v\right).
+\end{equation}
+
+这与论文目标中的 MAC 黏性应力离散方向是一致的。
+
+\subsection{动量预测步：AB2 对流 + CN 风格黏性项}
+
+当前动量预测器 \texttt{solve\_momentum\_predictor()} 使用的结构可概括为
+\begin{equation}
+\bm{u}^{*}
+ =
+\bm{u}^{n}
+ + \Delta t
+\left[
+ - \mathcal{N}^{AB2}
+ + \bm{f}_b
+ + \frac{\bm{f}_{st}^{n+\frac12}}{\rho^{n+\frac12}}
+\right]
+ + \frac{\Delta t}{2Re}
+\left[
+\frac{1}{\rho^{n+\frac12}}\mathcal{L}_{\eta^{n}}(\bm{u}^{n})
++
+\frac{1}{\rho^{n+\frac12}}\mathcal{L}_{\eta^{n+1}}(\bm{u}^{*})
+\right].
+\label{eq:momentum_predictor}
+\end{equation}
+
+其中：
+\begin{itemize}
+  \item 对流项首步使用一阶显式，之后使用 AB2：
+  \begin{equation}
+  \mathcal{N}^{AB2} =
+  \frac{3}{2}\mathcal{N}^{n}-\frac{1}{2}\mathcal{N}^{n-1}.
+  \end{equation}
+  \item 黏性项按论文形式区分 $\eta^n$ 与 $\eta^{n+1}$；
+  \item 预测步中不再显式使用旧压力，这对应论文的非增量 projection。
+\end{itemize}
+
+\subsection{动量预测子的求解策略}
+
+与 CH 一样，当前动量预测步也还没有使用完整的 Helmholtz/Krylov 求解器，而是采用局部对角近似的固定点迭代。也就是说，当前版本实现的是
+\begin{quote}
+CN 风格的离散结构 + 工程型 stationary iteration 求解器。
+\end{quote}
+
+这决定了当前代码在结构上已经靠近目标算法，但在线性求解器层面仍有继续增强空间。
+
+\section{表面张力的构造与离散位置}
+
+\subsection{时间位置}
+
+当前代码严格按照
+\begin{equation}
+C^{n+\frac12} = \frac12\left(C^n + C^{n+1}\right)
+\end{equation}
+来构造表面张力所需的中间相场。具体实现位于 \texttt{update\_surface\_tension\_force(c\_previous\_step\_, c\_)}，其中 \texttt{c\_previous\_step\_} 存储的是上一时间层相场，\texttt{c\_} 是当前外层迭代下更新后的相场。
+
+\subsection{空间位置}
+
+程序先在体心构造
+\begin{equation}
+f^c_{x,i,j}
+ =
+\frac{1}{Re\,Ca}\,\mu^{n+\frac12}_{i,j}\,(\partial_x C^{n+\frac12})_{i,j},
+\end{equation}
+\begin{equation}
+f^c_{y,i,j}
+ =
+\frac{1}{Re\,Ca}\,\mu^{n+\frac12}_{i,j}\,(\partial_y C^{n+\frac12})_{i,j},
+\end{equation}
+然后再分别构造位于速度控制体面的力：
+\begin{equation}
+f^u_{x,i+\frac12,j}
+ =
+\frac{1}{Re\,Ca}\,\mu^{n+\frac12}_{i+\frac12,j}\,
+\frac{C_{i,j}^{n+\frac12}-C_{i-1,j}^{n+\frac12}}{\Delta x},
+\end{equation}
+\begin{equation}
+f^v_{y,i,j+\frac12}
+ =
+\frac{1}{Re\,Ca}\,\mu^{n+\frac12}_{i,j+\frac12}\,
+\frac{C_{i,j}^{n+\frac12}-C_{i,j-1}^{n+\frac12}}{\Delta y}.
+\end{equation}
+
+这一做法的关键点是：表面张力项最终被放到了与压力梯度项相同的面心位置，从而在动量方程中与 $\nabla p/\rho$ 项在离散位置上保持一致。
+
+\section{压力修正与投影步骤}
+
+\subsection{非增量式压力投影}
+
+当前代码中 \texttt{pressure\_correction\_} 只是压力泊松求解过程中的工作变量；求解得到的场直接作为当前时间层的投影压力。对应方程为
+\begin{equation}
+\nabla \cdot \left(\frac{1}{\rho^{n+\frac12}}\nabla p^{n+\frac12}\right)
+ =
+\frac{\nabla \cdot \bm{u}^{*}}{\Delta t}.
+\label{eq:poisson_cont}
+\end{equation}
+
+离散后，程序组装的是一个正定型矩阵
+\begin{equation}
+A\,p^{n+\frac12} = b,
+\end{equation}
+其中 $A$ 对应于 $-\nabla_h\cdot\left[(1/\rho)\nabla_h\right]$，而右端通过
+\begin{equation}
+b = -\frac{\nabla_h \cdot \bm{u}^{*}}{\Delta t}
+\end{equation}
+写入，因此与式 \eqref{eq:poisson_cont} 在连续意义上等价。
+
+\subsection{支持的压力泊松求解器}
+
+当前主求解器支持四类压力修正求解方式：
+\begin{itemize}
+  \item 内置 Jacobi/SOR 风格迭代；
+  \item 内置 ICPCG（不完全 Cholesky 预条件共轭梯度）；
+  \item 外部 PETSc 求解；
+  \item 外部 HyDEA 求解。
+\end{itemize}
+
+需要特别指出一个当前实现细节：
+\begin{quote}
+在调度器里，\texttt{pressure\_scheme = icpcg}、\texttt{petsc\_pcg}、\texttt{hydea} 会显式选择相应求解器；若该字符串不匹配这三者，则会回落到内置 Jacobi/SOR 变系数压力修正。也就是说，默认配置中的 \texttt{incremental} 实际上当前会走内置 Jacobi/SOR 分支。
+\end{quote}
+
+\subsection{当前新增的原生 ICPCG}
+
+内置 ICPCG 分支的特点如下：
+\begin{itemize}
+  \item 直接在 C++ 中按当前变系数泊松算子组装 CSR 矩阵；
+  \item 使用 IC(0)-风格的不完全 $LDL^T$ 预条件；
+  \item 为纯 Neumann/周期问题添加极小 gauge shift，并通过减去均值消去零空间；
+  \item 输出每次迭代的绝对残差与相对残差。
+\end{itemize}
+
+\subsection{速度与压力校正}
+
+解得 $p^{n+\frac12}$ 后，速度校正为
+\begin{equation}
+u^{n+1}_{i+\frac12,j}
+ =
+u^{*}_{i+\frac12,j}
+ -
+\Delta t
+\frac{(\partial_x p^{n+\frac12})_{i+\frac12,j}}{\rho^{n+\frac12}_{i+\frac12,j}},
+\end{equation}
+\begin{equation}
+v^{n+1}_{i,j+\frac12}
+ =
+v^{*}_{i,j+\frac12}
+ -
+\Delta t
+\frac{(\partial_y p^{n+\frac12})_{i,j+\frac12}}{\rho^{n+\frac12}_{i,j+\frac12}}.
+\end{equation}
+
+由于周期边界或纯 Neumann 边界下压力只确定到一个常数，代码在每次投影后都会对压力场做减均值操作。
+
+\section{CH--NS 的当前耦合策略}
+
+\subsection{每个时间步的真实执行顺序}
+
+当前主求解器中，每个物理时间步都按论文 §3 的单次顺序执行：
+\begin{enumerate}
+  \item 保存上一时间层的 $C^n,\rho^n,\eta^n,\bm{u}^n$；
+  \item 用速度 $\bm{u}^{n}$ 推进 CH，得到 $C^{n+1}$；
+  \item 由 $C^{n+1}$ 更新 $\rho^{n+1}$ 与 $\eta^{n+1}$；
+  \item 构造
+  \begin{equation*}
+  \rho^{n+\frac12} = \frac12(\rho^n+\rho^{n+1}),
+  \qquad
+  \eta^{n+\frac12} = \frac12(\eta^n+\eta^{n+1}),
+  \end{equation*}
+  \item 用
+  \begin{equation*}
+  C^{n+\frac12} = \frac12(C^n+C^{n+1})
+  \end{equation*}
+  构造表面张力；
+  \item 构造中心差分动量对流算子；
+  \item 求解动量预测步，得到 $\bm{u}^{*}$；
+  \item 求解压力泊松方程，得到 $p^{n+\frac12}$；
+  \item 做投影校正，得到 $\bm{u}^{n+1}$。
+\end{enumerate}
+
+\subsection{关于外层耦合}
+
+当前主求解器已经不再使用旧版本中的步内 fixed-point 外层耦合循环，而是按论文 §3 的单次顺序执行一次 CH 和一次 NS/projection。因此，\texttt{coupling\_iterations} 这一旧配置项目前仅保留为兼容字段，不再决定主算法的推进结构。
+
+\subsection{与论文目标结构的一致性}
+
+如果只看大框架，当前代码与 Ding 2007 目标结构的一致性主要体现在：
+\begin{itemize}
+  \item 使用 staggered/MAC 网格；
+  \item 先更新 $C$，再用 $C^{n+1/2}$ 计算表面张力，最后推进 NS；
+  \item CH 使用 BDF2/AB2 风格的 split semi-implicit 结构；
+  \item NS 使用 projection method；
+  \item 压力方程使用变系数泊松形式。
+\end{itemize}
+
+但仍需清楚地区分如下工程近似：
+\begin{itemize}
+  \item CH 隐式子问题仍用 stationary iteration，而不是成熟线性求解器；
+  \item 动量预测子也仍是局部对角近似迭代，不是完整 Helmholtz 解法；
+  \item 边界条件选项仍较少，当前主求解器只有 periodic 与 no-slip wall 两类；
+  \item \texttt{mode} 在主求解器中目前并不控制时间推进分支，只影响部分初值构造。
+\end{itemize}
+
+\section{时间推进的程序视角}
+
+\subsection{初始化}
+
+初始化阶段做以下事情：
+\begin{itemize}
+  \item 根据配置文件设置网格与物理参数；
+  \item 生成相场初值：静止液滴或扰动平面界面；
+  \item 生成速度初值：常量 \texttt{advect\_u}, \texttt{advect\_v}；
+  \item 用相场更新 $\rho,\eta,\mu$；
+  \item 将 $C^0,\bm{u}^0,\rho^0,\eta^0$ 复制到“上一时间层”缓存；
+  \item 记录初始质量，用于后续质量漂移检查。
+\end{itemize}
+
+\subsection{主时间循环}
+
+主时间循环位于 \texttt{run()} 中：
+\begin{enumerate}
+  \item 打印并保存步 $0$ 的诊断量；
+  \item 对 $step=1,\dots,N$：
+  \begin{itemize}
+    \item 调用 \texttt{advance\_one\_timestep(step-1)}；
+    \item 视配置决定是否打印诊断量；
+    \item 视配置决定是否输出 VTK；
+    \item 将该步诊断加入 \texttt{history.csv}；
+    \item 检查质量漂移、散度、速度和化学势上限。
+  \end{itemize}
+\end{enumerate}
+
+\subsection{当前诊断量}
+
+当前程序会记录如下量：
+\begin{itemize}
+  \item 总质量与质量漂移；
+  \item 速度散度的 $L^2$ 范数与最大值；
+  \item 最大化学势；
+  \item 最大速度；
+  \item 动能与总自由能；
+  \item CH 内迭代残差与方程残差；
+  \item 耦合残差；
+  \item 压力修正残差；
+  \item 动量预测残差；
+  \item 压力迭代次数与动量迭代次数。
+\end{itemize}
+
+\section{当前主求解器与论文目标之间的差异}
+
+为了避免把“当前版本”误当成“论文最终复现版”，这里单独列出关键差异。
+
+\subsection{已经比较接近论文的部分}
+
+\begin{itemize}
+  \item 空间布局已经是 2D MAC / staggered grid；
+  \item CH 已经具有 BDF2/AB2 + WENO5 + split semi-implicit 的主框架；
+  \item NS 已经是变密度、变黏度、中心差分对流 + 非增量 projection 的结构；
+  \item 表面张力已经在时间上按 $C^{n+1/2}$ 构造，在空间上放到面心；
+  \item 压力泊松已经是变系数形式。
+\end{itemize}
+
+\subsection{当前仍属工程过渡实现的部分}
+
+\begin{itemize}
+  \item CH 与动量子问题的隐式求解器都还比较弱；
+  \item 当前非周期边界统一是 no-slip/no-penetration，没有完整的 slip-wall 分支；
+  \item \texttt{mode} 配置在主求解器里不是完整运行模式切换；
+  \item 轴对称与三维尚未进入主求解器实现；
+  \item balanced-force、极高密度比和论文终极算例还需要继续推进。
+\end{itemize}
+
+\section{当前代码如何使用以运行多相流模拟}
+
+\subsection{构建}
+
+在仓库根目录执行：
+\begin{verbatim}
+cd /home/weiyy/phaseField/dinghang/ding_nsch_reproduction
+cmake -S . -B build
+cmake --build build -j
+\end{verbatim}
+
+主程序可执行文件为：
+\begin{verbatim}
+./build/ding_nsch
+\end{verbatim}
+
+\subsection{运行方式}
+
+主程序的调用格式为：
+\begin{verbatim}
+./build/ding_nsch <case.cfg>
+\end{verbatim}
+
+例如，运行一个二维周期边界静止液滴多相流算例：
+\begin{verbatim}
+./build/ding_nsch testcases/05_static_droplet_periodic.cfg
+\end{verbatim}
+
+运行一个变密度比静止液滴算例：
+\begin{verbatim}
+./build/ding_nsch testcases/07_static_droplet_high_density_ratio.cfg
+\end{verbatim}
+
+若希望显式使用当前新增的原生 ICPCG 压力求解器，可运行：
+\begin{verbatim}
+./build/ding_nsch testcases/16_static_droplet_pressure_neumann_icpcg.cfg
+\end{verbatim}
+
+\subsection{一个可直接用于多相流模拟的最小配置}
+
+要让主程序真正执行两相流耦合计算，配置文件至少应包含如下核心参数：
+\begin{itemize}
+  \item 网格与时间：\texttt{nx}, \texttt{ny}, \texttt{dt}, \texttt{steps}, \texttt{lx}, \texttt{ly}；
+  \item 相场参数：\texttt{cn}, \texttt{pe}；
+  \item 流动参数：\texttt{re}, \texttt{ca}；
+  \item 两相物性比：\texttt{density\_ratio}, \texttt{viscosity\_ratio}；
+  \item 初始界面：\texttt{interface\_center\_x}, \texttt{interface\_center\_y}, \texttt{interface\_radius}；
+  \item 耦合与线性求解：\texttt{coupling\_iterations}, \texttt{coupling\_tolerance}, \texttt{ch\_inner\_iterations}, \texttt{momentum\_iterations}, \texttt{poisson\_iterations}；
+  \item 边界条件：\texttt{periodic\_x}, \texttt{periodic\_y}；
+  \item 输出控制：\texttt{output\_dir}, \texttt{write\_vtk}, \texttt{write\_every}。
+\end{itemize}
+
+如果你要的是“完整 CH--NS 两相流主路径”，建议使用
+\begin{equation*}
+\texttt{mode = coupled}
+\end{equation*}
+作为配置习惯；不过必须指出，当前主求解器里 \texttt{mode} 主要影响初始相场构造，而不会在时间推进阶段切换成另一套算法流程。
+
+\subsection{当前最重要的配置项}
+
+\paragraph{1. 压力求解器}
+\begin{itemize}
+  \item \texttt{pressure\_scheme = icpcg}：使用当前内置 ICPCG；
+  \item \texttt{pressure\_scheme = petsc\_pcg}：导出矩阵并调用 PETSc；
+  \item \texttt{pressure\_scheme = hydea}：导出矩阵并调用 HyDEA；
+  \item 其他值（包括默认 \texttt{incremental}）：当前会走内置 Jacobi/SOR 压力修正。
+\end{itemize}
+
+\paragraph{2. 动量对流格式}
+主求解器当前按论文 §3.2 的要求固定使用中心差分动量对流；旧版本中保留下来的 \texttt{momentum\_advection\_scheme} 兼容字段不再决定主路径算法。
+
+\paragraph{3. 输出文件}
+每个算例都会输出到
+\begin{equation*}
+\texttt{<output\_dir>/<name>/}
+\end{equation*}
+目录中，常见输出包括：
+\begin{itemize}
+  \item \texttt{summary.csv}；
+  \item \texttt{history.csv}；
+  \item \texttt{final\_cell\_fields.csv}；
+  \item 若 \texttt{write\_vtk = true}，则还会有 \texttt{.vtk} 与 \texttt{.pvd} 文件。
+\end{itemize}
+
+\subsection{结果查看}
+
+如果开启
+\begin{equation*}
+\texttt{write\_vtk = true},
+\end{equation*}
+则可在 ParaView 中直接打开
+\begin{equation*}
+\texttt{<case\_name>.pvd}
+\end{equation*}
+查看时间序列结果。输出字段包括：
+\begin{itemize}
+  \item 相场 \texttt{phase\_fraction}；
+  \item 压力 \texttt{pressure}；
+  \item 化学势 \texttt{chemical\_potential}；
+  \item 体心速度 \texttt{velocity}。
+\end{itemize}
+
+\subsection{关于仓库中其它可执行程序的说明}
+
+除主程序 \texttt{ding\_nsch} 外，仓库还提供：
+\begin{itemize}
+  \item \texttt{run\_phase1\_ns}：单相 NS / projection 内核；
+  \item \texttt{run\_phase2\_ch}：CH 模块；
+  \item \texttt{run\_phase3\_coupled}：阶段化耦合验证；
+  \item \texttt{phase1\_unit\_tests}, \texttt{phase2\_unit\_tests}, \texttt{phase3\_unit\_tests}, \texttt{phase4\_unit\_tests}：阶段性单元测试。
+\end{itemize}
+
+但若你的目标是直接跑当前主线二维多相流模拟，优先使用的仍然是：
+\begin{equation*}
+\texttt{./build/ding\_nsch <case.cfg>}.
+\end{equation*}
+
+\section{结论}
+
+综上，当前主求解器已经形成了一条较清晰的二维交错网格 CH--NS 耦合路径：在空间上采用 MAC 布局，在时间上采用“CH 更新 $\rightarrow$ 中点表面张力与中点物性 $\rightarrow$ 动量预测 $\rightarrow$ 变系数压力投影”的单次论文式框架。CH 模块已经具有 WENO5 守恒对流与 BDF2/AB2 风格的半隐式结构，NS 模块已经使用中心差分动量对流、CN 风格黏性项和非增量 projection；然而，CH 与动量子问题的隐式求解器仍属于工程型迭代器，这也是后续继续向论文级复现推进时最需要加强的部分之一。
+
+\end{document}
